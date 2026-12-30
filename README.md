@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/@areumtecnologia/unitychat.svg)](https://www.npmjs.com/package/@areumtecnologia/unitychat)
 [![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](https://opensource.org/licenses/ISC)
 
-Uma biblioteca de alto nível (wrapper) robusta e resiliente para a [Baileys](https://github.com/WhiskeySockets/Baileys). Facilita a criação e o gerenciamento de conexões com o WhatsApp, oferecendo uma arquitetura baseada em eventos unificados, normalização de mensagens para estruturas ricas e handlers especializados para simplificar a lógica de negócio do seu bot.
+Uma biblioteca de alto nível (wrapper) robusta e resiliente para a [WASockets](https://www.npmjs.com/package/@areumtecnologia/wasockets). Facilita a criação e o gerenciamento de conexões com o WhatsApp, oferecendo uma arquitetura baseada em eventos unificados, normalização de mensagens para estruturas ricas e handlers especializados para simplificar a lógica de negócio do seu bot.
 
 ---
 
@@ -91,6 +91,9 @@ Ao instanciar a classe `UnityChat`, você pode customizar o comportamento da con
 | `markOnlineOnConnect`| `boolean` | `false` | Mantém o status do bot como "Online" logo após conectar. |
 | `environment` | `Array` | `['Mac OS', 'Chrome', '144.0.7559.110']` | Array customizado para simular a plataforma do navegador da sessão. |
 | `waVersion` | `Array` | `null` | Sobrescreve a versão padrão do WhatsApp Web (Array de 3 números). |
+| `syncFullHistory` | `boolean` | `true` | Habilita a sincronização de histórico de mensagens. |
+| `historySyncLastMessageOnly` | `boolean` | `false` | Se `true`, adiciona apenas uma mensagem no histórico (a última mensagem recebida). |
+| `historySyncFilterStatus` | `string` | `'all'` | Filtra mensagens do histórico por status de leitura (`'all'`, `'read'` ou `'unread'`). |
 | `store` | `object` | `MessageStore` | Instância customizada para leitura e gravação em cache/banco de mensagens. |
 
 ---
@@ -98,6 +101,11 @@ Ao instanciar a classe `UnityChat`, você pode customizar o comportamento da con
 ## 🛠️ Métodos do Cliente (`UnityChat`)
 
 A classe `UnityChat` disponibiliza diversos métodos principais para gerenciar o ciclo de vida da conexão, obter informações do bot e realizar operações auxiliares:
+
+- **`setHistorySyncOptions({ lastMessageOnly, filterStatus })`**:
+  - **Parâmetros**: `options` (object com `lastMessageOnly`: boolean, `filterStatus`: `'all' | 'read' | 'unread'`)
+  - **Retorno**: `void`
+  - **Descrição**: Configura os filtros de histórico dinamicamente antes ou durante a sincronização.
 
 - **`connect()`**:
   - **Retorno**: `Promise<void>`
@@ -165,7 +173,7 @@ A classe `UnityChat` herda do `EventEmitter` do Node.js e emite eventos semânti
 -   `message_update`: Mensagem editada ou atualizada no chat (Ex: recebimento de confirmações).
 -   `message_delete`: Mensagem excluída da conversa.
 -   `message_reaction`: Reação com emoji recebida/enviada.
--   `messages_history_sync_done`: Sincronização de histórico concluída com sucesso.
+-   `messages_history_sync_done`: Sincronização de histórico concluída. Retorna o array aninhado `[ Contato <- chats: [ Chat <- messages: [ MensagensNormalizadas ] ] ]`.
 -   `broadcast_message`: Mensagem recebida via lista de transmissão ou Status.
 -   `notification`: Notificação interna de sistema ou protocolo.
 

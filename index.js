@@ -10,7 +10,6 @@ const {
     getContentType,
     useMultiFileAuthState,
     fetchLatestBaileysVersion,
-    getOldestMessageInChat,
     fetchMessageHistory,
     getAggregateVotesInPollMessage,
     getAggregateResponsesInEventMessage
@@ -86,7 +85,10 @@ class UnityChat extends EventEmitter {
         this.environment = options.environment || ['Mac OS', 'Chrome', '144.0.7559.110'];
         this.printQRInTerminal = options.printQRInTerminal || false;
         this.qrCode = null;
-        this.waVersion = options.waVersion || [2, 3000, 1038819500];
+        this.waVersion = options.waVersion || [2, 3000, 1047214234];
+        this.syncFullHistory = options.syncFullHistory !== undefined ? options.syncFullHistory : true;
+        this.historySyncLastMessageOnly = options.historySyncLastMessageOnly ?? options.historyOptions?.lastMessageOnly ?? false;
+        this.historySyncFilterStatus = options.historySyncFilterStatus ?? options.historyOptions?.filterStatus ?? 'all';
         // =================================================================================================
         //                                     INTEGRAÇÃO DOS HANDLERS
         // =================================================================================================
@@ -117,9 +119,9 @@ class UnityChat extends EventEmitter {
             auth: state,
             version: this.waVersion,
             browser: this.environment,
-            syncFullHistory: false,
+            syncFullHistory: this.syncFullHistory,
             logger: this.logger,
-            markOnlineOnConnect: this.markOnlineOnConnect || false,
+            markOnlineOnConnect: this.markOnlineOnConnect,
             keepAliveIntervalMs: 20000,
             connectTimeoutMs: 30000,
             defaultQueryTimeoutMs: 30000,
@@ -405,37 +407,304 @@ class UnityChat extends EventEmitter {
         this.sock.ev.on('chats.update', (event) => this.emit(Events.CHAT_UPDATE, event));
         this.sock.ev.on('chats.delete', (event) => this.emit(Events.CHAT_DELETE, event));
 
-        this.sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, isLatest, syncType }) => {
-            this.logger.info({ chats: chats.length, contacts: contacts.length, syncType }, 'Sincronização de histórico recebida');
+        this.sock.ev.on('messaging-history.set', async ({ chats = [], contacts = [], messages = [], isLatest, syncType, peerDataRequestSessionId, progress }) => {
+            this.logger.info({ chats: chats.length, contacts: contacts.length, messages: messages.length, syncType }, 'Sincronização de histórico recebida');
             try {
-                // Normaliza os contatos
+                const myId = this.user?.id ? jidNormalizedUser(this.user.id) : null;
+
+                // Função auxiliar para resolver o JID canônico (preferencialmente telefone @s.whatsapp.net)
+                const resolveJid = async (id, lid, phoneNumber) => {
+                    if (phoneNumber) {
+                        return jidNormalizedUser(phoneNumber);
+                    }
+                    if (id && id.endsWith('@lid')) {
+                        try {
+                            const pn = await this.users.getPnForLid(id);
+                            if (pn) return jidNormalizedUser(pn);
+                        } catch {
+                            // Se não resolver o LID, mantém o ID original
+                        }
+                    }
+                    return id ? jidNormalizedUser(id) : null;
+                };
+
+                // Árvores de agrupamento aninhado: contato <- chats <- mensagens
+                const contactTree = new Map();
+                const chatsTree = new Map();
+
+                // Trata especificamente sincronização de nomes de contatos (syncType === 4: PUSH_NAME)
+                if (syncType === 4) {
+                    for (const contact of contacts) {
+                        if (!contact.id) continue;
+                        const jid = await resolveJid(contact.id, contact.lid, contact.phoneNumber);
+                        if (!jid || jid === myId) continue;
+
+                        const notifyName = contact.notify || contact.name;
+                        const existing = await this.contacts.get(jid);
+                        let finalContact;
+                        if (existing) {
+                            if (notifyName) {
+                                existing.name = notifyName;
+                            }
+                            await this.contacts.set(existing.id, existing);
+                            finalContact = existing;
+                        } else if (notifyName) {
+                            finalContact = {
+                                id: jid,
+                                lid: contact.id.endsWith('@lid') ? contact.id : (contact.lid || null),
+                                name: notifyName,
+                                type: 'personal',
+                                isGroup: false,
+                                isNewsletter: false,
+                                metadata: { wid: jid, name: notifyName, type: 'personal' }
+                            };
+                            await this.contacts.set(finalContact.id, finalContact);
+                        }
+                        if (finalContact && !contactTree.has(jid)) {
+                            contactTree.set(jid, { ...finalContact, chats: [] });
+                        }
+                    }
+                    const nestedPushResult = Array.from(contactTree.values());
+                    nestedPushResult.isLatest = isLatest;
+                    nestedPushResult.syncType = syncType;
+                    nestedPushResult.peerDataRequestSessionId = peerDataRequestSessionId;
+                    nestedPushResult.progress = progress;
+
+                    this.emit(Events.MESSAGES_HISTORY_SYNC_DONE, nestedPushResult, { isLatest, syncType, peerDataRequestSessionId, progress });
+                    return;
+                }
+
+                // 1. Processa e hidrata contatos recebidos no histórico em memória
                 for (const contact of contacts) {
-                    const chatId = contact.id;
-                    const c = await this.contacts.normalize({ key: { remoteJid: chatId } });
-                    if (c && c.id && c.name && c.id !== this.user?.id) {
-                        this.contacts.set(c.id, c);
+                    if (!contact.id) continue;
+                    const jid = await resolveJid(contact.id, contact.lid, contact.phoneNumber);
+                    if (!jid || jid === myId) continue;
+
+                    const isGroup = jid.endsWith('@g.us');
+                    const isNewsletter = jid.endsWith('@newsletter');
+                    const isUser = jid.endsWith('@s.whatsapp.net');
+                    const contactName = contact.name || contact.notify || contact.verifiedName || (isGroup ? 'Grupo' : null);
+
+                    const existing = await this.contacts.get(jid);
+                    let finalContact;
+                    if (existing) {
+                        if (contactName) existing.name = contactName;
+                        if (contact.lid) existing.lid = contact.lid;
+                        await this.contacts.set(existing.id, existing);
+                        finalContact = existing;
+                    } else if (contactName) {
+                        finalContact = {
+                            id: jid,
+                            lid: contact.id.endsWith('@lid') ? contact.id : (contact.lid || null),
+                            name: contactName,
+                            type: isGroup ? 'group' : isNewsletter ? 'newsletter' : isUser ? 'personal' : 'unknown',
+                            isGroup,
+                            isNewsletter,
+                            metadata: { wid: jid, lid: contact.lid || null, name: contactName, type: isGroup ? 'group' : isNewsletter ? 'newsletter' : 'personal' }
+                        };
+                        await this.contacts.set(finalContact.id, finalContact);
+                    }
+                    if (finalContact && !contactTree.has(jid)) {
+                        contactTree.set(jid, { ...finalContact, chats: [] });
                     }
                 }
-                // Normaliza os chats
+
+                // 2. Processa os chats recebidos para complementar contatos e estruturar chats aninhados
                 for (const chat of chats) {
-                    const chatId = chat.id;
-                    const c = await this.contacts.normalize({ key: { remoteJid: chatId } });
-                    if (c && c.id && c.name && c.id !== this.user?.id) {
-                        this.contacts.set(c.id, c);
+                    if (!chat.id) continue;
+                    const jid = await resolveJid(chat.id, chat.lidJid, chat.pnJid);
+                    if (!jid || jid === myId) continue;
+
+                    const isGroup = jid.endsWith('@g.us');
+                    const isNewsletter = jid.endsWith('@newsletter');
+                    const isUser = jid.endsWith('@s.whatsapp.net');
+                    const chatName = chat.name || (isGroup ? 'Grupo' : null);
+
+                    const existing = await this.contacts.get(jid);
+                    let finalContact;
+                    if (existing) {
+                        if (chatName && (!existing.name || existing.name === jid.split('@')[0])) {
+                            existing.name = chatName;
+                        }
+                        if (chat.lidJid && !existing.lid) {
+                            existing.lid = chat.lidJid;
+                        }
+                        await this.contacts.set(existing.id, existing);
+                        finalContact = existing;
+                    } else {
+                        const name = chatName || (isGroup ? 'Grupo' : jid.split('@')[0]);
+                        finalContact = {
+                            id: jid,
+                            lid: chat.id.endsWith('@lid') ? chat.id : (chat.lidJid || null),
+                            name,
+                            type: isGroup ? 'group' : isNewsletter ? 'newsletter' : isUser ? 'personal' : 'unknown',
+                            isGroup,
+                            isNewsletter,
+                            metadata: { wid: jid, lid: chat.lidJid || null, name, type: isGroup ? 'group' : isNewsletter ? 'newsletter' : 'personal' }
+                        };
+                        await this.contacts.set(finalContact.id, finalContact);
                     }
-                    const chatMessages = messages.filter(m => m.key.remoteJid === chatId);
-                    for (const msg of chatMessages) {
-                        const nmsg = await MessageNormalizer.normalize(c, msg, this);
-                        if (nmsg && this.store) {
-                            if (this.store.saveMessage) {
-                                await this.store.saveMessage(chatId, nmsg);
-                            } else if (this.store.setMessage) {
-                                await this.store.setMessage(chatId, nmsg);
+
+                    // Prepara o nó do chat na árvore
+                    const { messages: _rawMsgs, ...chatMeta } = chat;
+                    const chatNode = {
+                        ...chatMeta,
+                        id: jid,
+                        name: finalContact.name,
+                        messages: []
+                    };
+                    chatsTree.set(jid, chatNode);
+
+                    let contactNode = contactTree.get(jid);
+                    if (!contactNode) {
+                        contactNode = { ...finalContact, chats: [] };
+                        contactTree.set(jid, contactNode);
+                    }
+                    if (!contactNode.chats.some(c => c.id === jid)) {
+                        contactNode.chats.push(chatNode);
+                    }
+                }
+
+                // 3. Normaliza, filtra e persiste as mensagens do histórico, vinculando-as aos seus chats
+                // 3.1 Agrupa mensagens brutas válidas por chatId
+                const chatMessagesMap = new Map();
+                for (const msg of messages) {
+                    if (!msg || !msg.message || msg.message.protocolMessage) continue;
+
+                    const rawChatId = msg.key?.remoteJid;
+                    if (!rawChatId) continue;
+
+                    const chatId = await resolveJid(rawChatId, null, null);
+                    if (!chatId) continue;
+
+                    if (!chatMessagesMap.has(chatId)) {
+                        chatMessagesMap.set(chatId, []);
+                    }
+                    chatMessagesMap.get(chatId).push({ msg, rawChatId });
+                }
+
+                // 3.2 Processa as mensagens por chat aplicando filtros de status e última mensagem
+                for (const [chatId, msgItems] of chatMessagesMap.entries()) {
+                    let chatContact = await this.contacts.get(chatId);
+                    if (!chatContact) {
+                        const firstMsg = msgItems[0]?.msg;
+                        const isGroup = chatId.endsWith('@g.us');
+                        const isNewsletter = chatId.endsWith('@newsletter');
+                        const isUser = chatId.endsWith('@s.whatsapp.net');
+                        const name = isGroup ? 'Grupo' : (firstMsg?.pushName || chatId.split('@')[0]);
+
+                        chatContact = {
+                            id: chatId,
+                            lid: msgItems[0]?.rawChatId?.endsWith('@lid') ? msgItems[0].rawChatId : null,
+                            name,
+                            type: isGroup ? 'group' : isNewsletter ? 'newsletter' : isUser ? 'personal' : 'unknown',
+                            isGroup,
+                            isNewsletter,
+                            metadata: { wid: chatId, name, type: isGroup ? 'group' : isNewsletter ? 'newsletter' : 'personal' }
+                        };
+                        await this.contacts.set(chatContact.id, chatContact);
+                    }
+
+                    let chatNode = chatsTree.get(chatId);
+                    if (!chatNode) {
+                        chatNode = {
+                            id: chatId,
+                            name: chatContact.name,
+                            messages: []
+                        };
+                        chatsTree.set(chatId, chatNode);
+
+                        let contactNode = contactTree.get(chatId);
+                        if (!contactNode) {
+                            contactNode = { ...chatContact, chats: [] };
+                            contactTree.set(chatId, contactNode);
+                        }
+                        if (!contactNode.chats.some(c => c.id === chatId)) {
+                            contactNode.chats.push(chatNode);
+                        }
+                    }
+
+                    // Ordena cronologicamente
+                    msgItems.sort((a, b) => Number(a.msg.messageTimestamp || 0) - Number(b.msg.messageTimestamp || 0));
+
+                    // Identifica status lida/não lida para cada mensagem
+                    const unreadCount = Number(chatNode.unreadCount || 0);
+                    const receivedCount = msgItems.filter(i => !i.msg.key?.fromMe).length;
+                    let receivedSeen = 0;
+
+                    const evaluatedItems = msgItems.map(item => {
+                        const isFromMe = !!item.msg.key?.fromMe;
+                        let isRead = true;
+
+                        if (!isFromMe) {
+                            receivedSeen++;
+                            // Se houver mensagens não lidas no chat, as últimas `unreadCount` mensagens recebidas são não lidas
+                            if (unreadCount > 0 && receivedSeen > (receivedCount - unreadCount)) {
+                                isRead = false;
                             }
+                        } else {
+                            // Mensagens enviadas: lidas se status for READ (4) ou PLAYED (5) ou se chat sem pendências
+                            isRead = item.msg.status >= 4 || unreadCount === 0;
+                        }
+
+                        return { ...item, isRead };
+                    });
+
+                    // Aplica filtro por status de leitura ('read' ou 'unread')
+                    let filteredItems = evaluatedItems;
+                    if (this.historySyncFilterStatus === 'read') {
+                        filteredItems = evaluatedItems.filter(item => item.isRead === true);
+                    } else if (this.historySyncFilterStatus === 'unread') {
+                        filteredItems = evaluatedItems.filter(item => item.isRead === false);
+                    }
+
+                    // Aplica filtro de apenas uma mensagem no histórico (a última msg recebida)
+                    if (this.historySyncLastMessageOnly && filteredItems.length > 0) {
+                        // Busca a última mensagem recebida (!fromMe)
+                        let targetItem = null;
+                        for (let i = filteredItems.length - 1; i >= 0; i--) {
+                            if (!filteredItems[i].msg.key?.fromMe) {
+                                targetItem = filteredItems[i];
+                                break;
+                            }
+                        }
+                        // Fallback: se não houver mensagem recebida, pega a última mensagem disponível
+                        if (!targetItem) {
+                            targetItem = filteredItems[filteredItems.length - 1];
+                        }
+                        filteredItems = targetItem ? [targetItem] : [];
+                    }
+
+                    // Normaliza e persiste apenas as mensagens selecionadas
+                    for (const item of filteredItems) {
+                        try {
+                            const nmsg = await MessageNormalizer.normalize(chatContact, item.msg, this);
+                            if (nmsg) {
+                                nmsg.isRead = item.isRead;
+                                nmsg.isUnread = !item.isRead;
+                                chatNode.messages.push(nmsg);
+                                if (this.store) {
+                                    if (this.store.saveMessage) {
+                                        await this.store.saveMessage(chatId, nmsg);
+                                    } else if (this.store.setMessage) {
+                                        await this.store.setMessage(chatId, nmsg);
+                                    }
+                                }
+                            }
+                        } catch (msgErr) {
+                            this.logger.warn({ chatId, msgId: item.msg.key?.id, err: msgErr.message }, 'Falha ao normalizar mensagem do histórico');
                         }
                     }
                 }
-                this.emit(Events.MESSAGES_HISTORY_SYNC_DONE, { chats, contacts, messages, isLatest, syncType });
+
+                // Monta o array aninhado de contatos com seus respectivos chats e mensagens
+                const nestedHistory = Array.from(contactTree.values());
+                nestedHistory.isLatest = isLatest;
+                nestedHistory.syncType = syncType;
+                nestedHistory.peerDataRequestSessionId = peerDataRequestSessionId;
+                nestedHistory.progress = progress;
+
+                this.emit(Events.MESSAGES_HISTORY_SYNC_DONE, nestedHistory, { isLatest, syncType, peerDataRequestSessionId, progress });
 
             } catch (error) {
                 this.emit(Events.ERROR, error);
@@ -583,13 +852,41 @@ class UnityChat extends EventEmitter {
         return this.sock.sendPresenceUpdate('composing', jid);
     }
 
-    async getMessages(jid, limit = 50) {
-        const msg = await getOldestMessageInChat(jid)
+    async getMessages(oldMsg, limit = 50) {
+        const msg = oldMsg;
+        if (!msg || !msg.key || !msg.messageTimestamp) {
+            return { error: "INITIAL_MESSAGE_NOT_FOUND" }
+        }
+
         return await fetchMessageHistory(
             limit, //quantity (max: 50 per query)
             msg.key,
             msg.messageTimestamp
         )
+    }
+
+    /**
+     * Normaliza um JID de usuário (remove sufixos de dispositivo ou formatações extras).
+     * @param {string} jid 
+     * @returns {string}
+     */
+    jidNormalizedUser(jid) {
+        return jidNormalizedUser(jid);
+    }
+
+    /**
+     * Configura opções de filtro para a sincronização de histórico de mensagens.
+     * @param {object} options
+     * @param {boolean} [options.lastMessageOnly] - Se true, inclui apenas a última mensagem recebida de cada chat.
+     * @param {'all' | 'read' | 'unread'} [options.filterStatus] - Filtra mensagens por status ('all', 'read' ou 'unread').
+     */
+    setHistorySyncOptions({ lastMessageOnly, filterStatus } = {}) {
+        if (lastMessageOnly !== undefined) {
+            this.historySyncLastMessageOnly = !!lastMessageOnly;
+        }
+        if (filterStatus !== undefined && ['all', 'read', 'unread'].includes(filterStatus)) {
+            this.historySyncFilterStatus = filterStatus;
+        }
     }
 
 }

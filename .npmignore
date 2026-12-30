@@ -1,3 +1,7 @@
 .baileys/
+# Ignore data directory (contains sensitive session data)
+data/
+# Ignore tests directory
 tests/
+# Ignore IDE workspace files
 *.code-workspace
